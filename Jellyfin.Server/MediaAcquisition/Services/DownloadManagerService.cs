@@ -212,8 +212,10 @@ public class DownloadManagerService : IDownloadManagerService
             throw new InvalidOperationException("Insufficient disk space for download");
         }
 
-        // Ensure category exists in qBittorrent
-        await _qbClient.CreateCategoryAsync(_options.TorrentCategory, downloadPath, cancellationToken).ConfigureAwait(false);
+        // Ensure the category exists. The per-download location is passed as the torrent's
+        // own savepath below; setting it on the shared category here would have concurrent
+        // downloads overwrite each other's destination.
+        await _qbClient.CreateCategoryAsync(_options.TorrentCategory, null, cancellationToken).ConfigureAwait(false);
 
         // Add torrent to qBittorrent with the library path
         var added = await _qbClient.AddTorrentAsync(
@@ -292,8 +294,10 @@ public class DownloadManagerService : IDownloadManagerService
             throw new InvalidOperationException("Insufficient disk space for download");
         }
 
-        // Ensure category exists in qBittorrent
-        await _qbClient.CreateCategoryAsync(_options.TorrentCategory, downloadPath, cancellationToken).ConfigureAwait(false);
+        // Ensure the category exists. The per-download location is passed as the torrent's
+        // own savepath below; setting it on the shared category here would have concurrent
+        // downloads overwrite each other's destination.
+        await _qbClient.CreateCategoryAsync(_options.TorrentCategory, null, cancellationToken).ConfigureAwait(false);
 
         // Add torrent to qBittorrent with the library path
         var added = await _qbClient.AddTorrentAsync(

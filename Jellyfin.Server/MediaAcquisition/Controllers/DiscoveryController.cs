@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Api;
 using Jellyfin.Api.Extensions;
+using Jellyfin.Server.MediaAcquisition.Configuration;
 using Jellyfin.Server.MediaAcquisition.Data;
 using Jellyfin.Server.MediaAcquisition.Data.Entities;
 using Jellyfin.Server.MediaAcquisition.Indexers;
@@ -15,6 +16,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Jellyfin.Server.MediaAcquisition.Controllers;
 
@@ -32,6 +34,7 @@ public class DiscoveryController : BaseJellyfinApiController
     private readonly IDownloadManagerService _downloadManager;
     private readonly IDiscoveryFavoriteRepository _favoriteRepository;
     private readonly ILogger<DiscoveryController> _logger;
+    private readonly MediaAcquisitionOptions _options;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DiscoveryController"/> class.
@@ -42,13 +45,15 @@ public class DiscoveryController : BaseJellyfinApiController
     /// <param name="downloadManager">The download manager service.</param>
     /// <param name="favoriteRepository">The favorites repository.</param>
     /// <param name="logger">The logger.</param>
+    /// <param name="options">The configuration options.</param>
     public DiscoveryController(
         IDiscoveryService discoveryService,
         ITorrentSearchService searchService,
         ILibraryPathResolver pathResolver,
         IDownloadManagerService downloadManager,
         IDiscoveryFavoriteRepository favoriteRepository,
-        ILogger<DiscoveryController> logger)
+        ILogger<DiscoveryController> logger,
+        IOptions<MediaAcquisitionOptions> options)
     {
         _discoveryService = discoveryService;
         _searchService = searchService;
@@ -56,6 +61,44 @@ public class DiscoveryController : BaseJellyfinApiController
         _downloadManager = downloadManager;
         _favoriteRepository = favoriteRepository;
         _logger = logger;
+        _options = options.Value;
+    }
+
+    /// <summary>
+    /// Validates a torrent source supplied by the client. Magnet URIs are always allowed;
+    /// http(s) URLs only when they point at a configured indexer, so a caller cannot make
+    /// the server fetch an arbitrary address.
+    /// </summary>
+    /// <param name="source">The magnet URI or download URL.</param>
+    /// <returns>True when the source may be handed to the download client.</returns>
+    private bool IsAllowedTorrentSource(string? source)
+    {
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            return false;
+        }
+
+        if (source.StartsWith("magnet:?", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!Uri.TryCreate(source, UriKind.Absolute, out var uri)
+            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+        {
+            return false;
+        }
+
+        foreach (var indexer in _options.Indexers)
+        {
+            if (Uri.TryCreate(indexer.BaseUrl, UriKind.Absolute, out var indexerUri)
+                && string.Equals(indexerUri.Host, uri.Host, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // ===== MOVIES =====
@@ -450,6 +493,12 @@ public class DiscoveryController : BaseJellyfinApiController
                 downloadUrl = null;
             }
 
+            if (!IsAllowedTorrentSource(magnetLink))
+            {
+                _logger.LogWarning("Rejected movie download with disallowed torrent source for {Title}", request.Title);
+                return BadRequest("Torrent source must be a magnet URI or a URL on a configured indexer.");
+            }
+
             var torrent = new TorrentSearchResult
             {
                 Title = request.Title,
@@ -525,6 +574,12 @@ public class DiscoveryController : BaseJellyfinApiController
                 // Neither is a magnet link - use downloadUrl if available
                 magnetLink = !string.IsNullOrEmpty(rawDownload) ? rawDownload : rawMagnet;
                 downloadUrl = null;
+            }
+
+            if (!IsAllowedTorrentSource(magnetLink))
+            {
+                _logger.LogWarning("Rejected TV download with disallowed torrent source for {Title}", request.Title);
+                return BadRequest("Torrent source must be a magnet URI or a URL on a configured indexer.");
             }
 
             var torrent = new TorrentSearchResult

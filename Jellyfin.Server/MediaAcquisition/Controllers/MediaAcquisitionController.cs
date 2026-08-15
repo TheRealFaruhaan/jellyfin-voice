@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Api;
+using Jellyfin.Api.Constants;
 using Jellyfin.Api.Extensions;
 using Jellyfin.Server.MediaAcquisition.Indexers;
 using Jellyfin.Server.MediaAcquisition.Models;
@@ -47,6 +48,50 @@ public class MediaAcquisitionController : BaseJellyfinApiController
         _downloadManager = downloadManager;
         _logger = logger;
     }
+
+    /// <summary>
+    /// Checks that the caller may manage the given download: administrators may manage any
+    /// download, everyone else only the ones they started themselves.
+    /// </summary>
+    /// <param name="id">The download ID.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>Null when access is allowed, otherwise the result to return.</returns>
+    private async Task<ActionResult?> CheckDownloadAccessAsync(Guid id, CancellationToken cancellationToken)
+    {
+        var download = await _downloadManager.GetDownloadAsync(id, cancellationToken).ConfigureAwait(false);
+        if (download == null)
+        {
+            return NotFound();
+        }
+
+        if (User.IsInRole(UserRoles.Administrator))
+        {
+            return null;
+        }
+
+        if (download.InitiatedByUserId.Equals(User.GetUserId()))
+        {
+            return null;
+        }
+
+        _logger.LogWarning(
+            "User {UserId} attempted to manage download {DownloadId} started by {OwnerId}",
+            User.GetUserId(),
+            id,
+            download.InitiatedByUserId);
+
+        return Forbid();
+    }
+
+    /// <summary>
+    /// Rejects anything that is not a magnet URI. qBittorrent's add endpoint also accepts
+    /// http(s) URLs, which would let a caller make the server fetch an arbitrary address.
+    /// </summary>
+    /// <param name="magnetLink">The magnet link to validate.</param>
+    /// <returns>True when the link is an acceptable magnet URI.</returns>
+    private static bool IsValidMagnetLink(string? magnetLink)
+        => !string.IsNullOrWhiteSpace(magnetLink)
+            && magnetLink.StartsWith("magnet:?", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Gets qBittorrent connection status.
@@ -250,6 +295,11 @@ public class MediaAcquisitionController : BaseJellyfinApiController
         [FromBody, Required] StartEpisodeDownloadRequest request,
         CancellationToken cancellationToken)
     {
+        if (!IsValidMagnetLink(request.MagnetLink))
+        {
+            return BadRequest("MagnetLink must be a magnet URI.");
+        }
+
         try
         {
             var userId = User.GetUserId();
@@ -297,6 +347,11 @@ public class MediaAcquisitionController : BaseJellyfinApiController
         [FromBody, Required] StartMovieDownloadRequest request,
         CancellationToken cancellationToken)
     {
+        if (!IsValidMagnetLink(request.MagnetLink))
+        {
+            return BadRequest("MagnetLink must be a magnet URI.");
+        }
+
         try
         {
             var userId = User.GetUserId();
@@ -342,6 +397,12 @@ public class MediaAcquisitionController : BaseJellyfinApiController
         [FromRoute, Required] Guid id,
         CancellationToken cancellationToken)
     {
+        var denied = await CheckDownloadAccessAsync(id, cancellationToken).ConfigureAwait(false);
+        if (denied != null)
+        {
+            return denied;
+        }
+
         try
         {
             await _downloadManager.PauseDownloadAsync(id, cancellationToken).ConfigureAwait(false);
@@ -368,6 +429,12 @@ public class MediaAcquisitionController : BaseJellyfinApiController
         [FromRoute, Required] Guid id,
         CancellationToken cancellationToken)
     {
+        var denied = await CheckDownloadAccessAsync(id, cancellationToken).ConfigureAwait(false);
+        if (denied != null)
+        {
+            return denied;
+        }
+
         try
         {
             await _downloadManager.ResumeDownloadAsync(id, cancellationToken).ConfigureAwait(false);
@@ -396,6 +463,12 @@ public class MediaAcquisitionController : BaseJellyfinApiController
         [FromQuery] bool deleteFiles = false,
         CancellationToken cancellationToken = default)
     {
+        var denied = await CheckDownloadAccessAsync(id, cancellationToken).ConfigureAwait(false);
+        if (denied != null)
+        {
+            return denied;
+        }
+
         try
         {
             await _downloadManager.CancelDownloadAsync(id, deleteFiles, cancellationToken).ConfigureAwait(false);
@@ -424,6 +497,12 @@ public class MediaAcquisitionController : BaseJellyfinApiController
         [FromRoute, Required] Guid id,
         CancellationToken cancellationToken)
     {
+        var denied = await CheckDownloadAccessAsync(id, cancellationToken).ConfigureAwait(false);
+        if (denied != null)
+        {
+            return denied;
+        }
+
         try
         {
             await _downloadManager.ImportDownloadAsync(id, cancellationToken).ConfigureAwait(false);

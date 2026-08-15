@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Extensions;
 using Jellyfin.Server.MediaAcquisition.Data.Entities;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Session;
@@ -59,11 +61,21 @@ public class TorrentProgressEventEmitter : ITorrentProgressEventEmitter
                 ErrorMessage = download.ErrorMessage
             };
 
-            // Send to all admin sessions
+            // Send to all admin sessions, plus the user who requested the download so
+            // non-admin requesters also get live progress.
             await _sessionManager.SendMessageToAdminSessions(
-                SessionMessageType.RefreshProgress,
+                SessionMessageType.TorrentProgress,
                 progressData,
                 cancellationToken).ConfigureAwait(false);
+
+            if (!download.InitiatedByUserId.IsEmpty())
+            {
+                await _sessionManager.SendMessageToUserSessions(
+                    new List<Guid> { download.InitiatedByUserId },
+                    SessionMessageType.TorrentProgress,
+                    progressData,
+                    cancellationToken).ConfigureAwait(false);
+            }
 
             _logger.LogDebug("Emitted progress update for {Name}: {Progress:F1}%", download.Name, download.Progress);
         }

@@ -35,8 +35,6 @@ namespace MediaBrowser.Model.Session
         PackageUninstalled,
         ActivityLogEntry,
         ScheduledTasksInfo,
-        VoiceChatSignal,
-        VoiceChatState,
 
         // Client -> Server
         ActivityLogEntryStart,
@@ -48,5 +46,11 @@ namespace MediaBrowser.Model.Session
 
         // Shared
         KeepAlive,
+
+        // Custom (Server -> Client).
+        // Appended at the end so upstream members keep their original ordinal values.
+        VoiceChatSignal,
+        VoiceChatState,
+        TorrentProgress,
     }
 }

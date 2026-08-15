@@ -21,13 +21,11 @@ public class TorznabIndexer : ITorrentIndexer
     private readonly ILogger<TorznabIndexer> _logger;
     private readonly TorrentIndexerConfig _config;
 
-    // Torznab category IDs
-    private const int CategoryTvHd = 5040;
-    private const int CategoryTvSd = 5030;
-    private const int CategoryMoviesHd = 2040;
-    private const int CategoryMoviesSd = 2030;
-    private const int CategoryMovies4K = 2045;
-    private const int CategoryTv4K = 5045;
+    // Torznab category IDs: parent (5000/2000) first, then SD/HD/UHD subcategories.
+    // The parent must be included — many public indexers tag releases only with the
+    // parent category, so filtering on subcategories alone silently returns nothing.
+    private const string TvCategories = "5000,5030,5040,5045";
+    private const string MovieCategories = "2000,2030,2040,2045";
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TorznabIndexer"/> class.
@@ -73,7 +71,7 @@ public class TorznabIndexer : ITorrentIndexer
             var url = BuildSearchUrl("search", new Dictionary<string, string>
             {
                 ["q"] = searchQuery,
-                ["cat"] = $"{CategoryTvHd},{CategoryTvSd},{CategoryTv4K}"
+                ["cat"] = TvCategories
             }, providerIds);
 
             var response = await SendSearchRequestAsync(url, cancellationToken).ConfigureAwait(false);
@@ -108,7 +106,7 @@ public class TorznabIndexer : ITorrentIndexer
             var url = BuildSearchUrl("search", new Dictionary<string, string>
             {
                 ["q"] = searchQuery,
-                ["cat"] = $"{CategoryMoviesHd},{CategoryMoviesSd},{CategoryMovies4K}"
+                ["cat"] = MovieCategories
             }, providerIds);
 
             var response = await SendSearchRequestAsync(url, cancellationToken).ConfigureAwait(false);
@@ -170,8 +168,8 @@ public class TorznabIndexer : ITorrentIndexer
         {
             // Use 'search' type for maximum compatibility with all indexers
             var categories = category.Equals("tv", StringComparison.OrdinalIgnoreCase)
-                ? $"{CategoryTvHd},{CategoryTvSd},{CategoryTv4K}"
-                : $"{CategoryMoviesHd},{CategoryMoviesSd},{CategoryMovies4K}";
+                ? TvCategories
+                : MovieCategories;
 
             var url = BuildSearchUrl("search", new Dictionary<string, string>
             {
@@ -222,9 +220,19 @@ public class TorznabIndexer : ITorrentIndexer
         string url;
         if (IsProwlarr)
         {
-            // Use Prowlarr native API format (API key sent via header)
+            // Use Prowlarr native API format (API key sent via header).
             var query = parameters.TryGetValue("q", out var q) ? q : string.Empty;
-            url = $"{baseUrl}/api/v1/search?query={Uri.EscapeDataString(query)}";
+            url = $"{baseUrl}/api/v1/search?query={Uri.EscapeDataString(query)}&type={Uri.EscapeDataString(searchType)}";
+
+            // Prowlarr takes repeated `categories` params. Without them it queries every
+            // configured tracker regardless of whether it can serve the content type.
+            if (parameters.TryGetValue("cat", out var cats) && !string.IsNullOrWhiteSpace(cats))
+            {
+                foreach (var cat in cats.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    url += $"&categories={Uri.EscapeDataString(cat)}";
+                }
+            }
         }
         else
         {

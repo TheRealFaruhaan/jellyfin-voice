@@ -22,6 +22,7 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     private readonly ILogger<QBittorrentClient> _logger;
     private readonly MediaAcquisitionOptions _options;
     private readonly SemaphoreSlim _loginLock = new(1, 1);
+    private readonly CookieContainer? _cookieContainer;
     private bool _isAuthenticated;
     private DateTime _lastLoginAttempt = DateTime.MinValue;
     private bool _disposed;
@@ -32,32 +33,48 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <param name="httpClient">The HTTP client.</param>
     /// <param name="logger">The logger.</param>
     /// <param name="options">The configuration options.</param>
+    /// <param name="cookieContainer">The cookie container backing <paramref name="httpClient"/>, used to clear expired sessions.</param>
     public QBittorrentClient(
         HttpClient httpClient,
         ILogger<QBittorrentClient> logger,
-        IOptions<MediaAcquisitionOptions> options)
+        IOptions<MediaAcquisitionOptions> options,
+        CookieContainer? cookieContainer = null)
     {
         _httpClient = httpClient;
         _logger = logger;
         _options = options.Value;
+        _cookieContainer = cookieContainer;
 
         _httpClient.BaseAddress = new Uri(_options.QBittorrentUrl.TrimEnd('/') + "/api/v2/");
         _httpClient.Timeout = TimeSpan.FromSeconds(30);
     }
 
     /// <inheritdoc />
-    public async Task<bool> LoginAsync(CancellationToken cancellationToken = default)
+    public Task<bool> LoginAsync(CancellationToken cancellationToken = default)
+        => LoginAsync(cancellationToken, force: false);
+
+    private async Task<bool> LoginAsync(CancellationToken cancellationToken, bool force)
     {
         await _loginLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // Rate limit login attempts
-            if (DateTime.UtcNow - _lastLoginAttempt < TimeSpan.FromSeconds(5))
+            // Rate limit login attempts. A forced login follows a rejected session, where
+            // backing off would just keep reusing the dead cookie.
+            if (!force && DateTime.UtcNow - _lastLoginAttempt < TimeSpan.FromSeconds(5))
             {
                 return _isAuthenticated;
             }
 
             _lastLoginAttempt = DateTime.UtcNow;
+
+            // Drop the stale session cookie so qBittorrent issues a fresh SID.
+            if (force && _cookieContainer != null)
+            {
+                foreach (Cookie cookie in _cookieContainer.GetCookies(_httpClient.BaseAddress!))
+                {
+                    cookie.Expired = true;
+                }
+            }
 
             var content = new FormUrlEncodedContent(new Dictionary<string, string>
             {
@@ -90,9 +107,9 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task<string> GetVersionAsync(CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
-        var response = await _httpClient.GetAsync("app/version", cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.GetAsync("app/version", cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -101,15 +118,15 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task<IReadOnlyList<QBittorrentTorrent>> GetTorrentsAsync(string? category = null, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
         var url = "torrents/info";
         if (!string.IsNullOrEmpty(category))
         {
             url += $"?category={Uri.EscapeDataString(category)}";
         }
 
-        var response = await _httpClient.GetAsync(url, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.GetAsync(url, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -128,9 +145,9 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task<IReadOnlyList<QBittorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
-        var response = await _httpClient.GetAsync($"torrents/files?hash={hash}", cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.GetAsync($"torrents/files?hash={Uri.EscapeDataString(hash)}", cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
@@ -142,8 +159,6 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task<bool> AddTorrentAsync(string magnetLink, string? savePath = null, string? category = null, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
         var formData = new Dictionary<string, string>
         {
             ["urls"] = magnetLink
@@ -159,9 +174,9 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
             formData["category"] = category;
         }
 
-        var content = new FormUrlEncodedContent(formData);
-
-        var response = await _httpClient.PostAsync("torrents/add", content, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.PostAsync("torrents/add", new FormUrlEncodedContent(formData), cancellationToken),
+            cancellationToken).ConfigureAwait(false);
 
         if (response.IsSuccessStatusCode)
         {
@@ -177,14 +192,12 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task PauseTorrentAsync(string hash, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
-        var content = new FormUrlEncodedContent(new Dictionary<string, string>
-        {
-            ["hashes"] = hash
-        });
-
-        var response = await _httpClient.PostAsync("torrents/pause", content, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.PostAsync(
+                "torrents/pause",
+                new FormUrlEncodedContent(new Dictionary<string, string> { ["hashes"] = hash }),
+                cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         _logger.LogDebug("Paused torrent: {Hash}", hash);
@@ -193,14 +206,12 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task ResumeTorrentAsync(string hash, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
-        var content = new FormUrlEncodedContent(new Dictionary<string, string>
-        {
-            ["hashes"] = hash
-        });
-
-        var response = await _httpClient.PostAsync("torrents/resume", content, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.PostAsync(
+                "torrents/resume",
+                new FormUrlEncodedContent(new Dictionary<string, string> { ["hashes"] = hash }),
+                cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         _logger.LogDebug("Resumed torrent: {Hash}", hash);
@@ -209,15 +220,16 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task DeleteTorrentAsync(string hash, bool deleteFiles = false, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
-        var content = new FormUrlEncodedContent(new Dictionary<string, string>
-        {
-            ["hashes"] = hash,
-            ["deleteFiles"] = deleteFiles.ToString().ToLowerInvariant()
-        });
-
-        var response = await _httpClient.PostAsync("torrents/delete", content, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.PostAsync(
+                "torrents/delete",
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["hashes"] = hash,
+                    ["deleteFiles"] = deleteFiles.ToString().ToLowerInvariant()
+                }),
+                cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
 
         _logger.LogInformation("Deleted torrent: {Hash}, deleteFiles: {DeleteFiles}", hash, deleteFiles);
@@ -226,23 +238,22 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
     /// <inheritdoc />
     public async Task SetCategoryAsync(string hash, string category, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
-        var content = new FormUrlEncodedContent(new Dictionary<string, string>
-        {
-            ["hashes"] = hash,
-            ["category"] = category
-        });
-
-        var response = await _httpClient.PostAsync("torrents/setCategory", content, cancellationToken).ConfigureAwait(false);
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.PostAsync(
+                "torrents/setCategory",
+                new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["hashes"] = hash,
+                    ["category"] = category
+                }),
+                cancellationToken),
+            cancellationToken).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
     }
 
     /// <inheritdoc />
     public async Task CreateCategoryAsync(string category, string? savePath = null, CancellationToken cancellationToken = default)
     {
-        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
-
         var formData = new Dictionary<string, string>
         {
             ["category"] = category
@@ -253,11 +264,13 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
             formData["savePath"] = savePath;
         }
 
-        var content = new FormUrlEncodedContent(formData);
+        // SendAuthenticatedAsync re-authenticates first if the session lapsed, so a 403 that
+        // survives the retry is a genuine path/permission problem rather than a dead cookie.
+        using var response = await SendAuthenticatedAsync(
+            () => _httpClient.PostAsync("torrents/createCategory", new FormUrlEncodedContent(formData), cancellationToken),
+            cancellationToken).ConfigureAwait(false);
 
         // This endpoint returns 409 if category already exists, which is fine
-        var response = await _httpClient.PostAsync("torrents/createCategory", content, cancellationToken).ConfigureAwait(false);
-
         if (response.StatusCode != HttpStatusCode.Conflict)
         {
             if (response.StatusCode == HttpStatusCode.Forbidden)
@@ -279,14 +292,14 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
         try
         {
             // Force a fresh login attempt to verify connection is still alive
-            var loginSuccess = await LoginAsync(cancellationToken).ConfigureAwait(false);
+            var loginSuccess = await LoginAsync(cancellationToken, force: true).ConfigureAwait(false);
             if (!loginSuccess)
             {
                 _logger.LogWarning("qBittorrent connection check failed: login unsuccessful");
                 return false;
             }
 
-            var response = await _httpClient.GetAsync("app/version", cancellationToken).ConfigureAwait(false);
+            using var response = await _httpClient.GetAsync("app/version", cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("qBittorrent version check failed with status {StatusCode}", response.StatusCode);
@@ -316,6 +329,40 @@ public class QBittorrentClient : IQBittorrentClient, IDisposable
                 throw new InvalidOperationException("Failed to authenticate with qBittorrent");
             }
         }
+    }
+
+    /// <summary>
+    /// Issues an authenticated request, transparently re-authenticating once if qBittorrent
+    /// rejects the session. qBittorrent expires its SID cookie after a period of inactivity,
+    /// so a long-lived client will otherwise keep sending a dead cookie and every call fails
+    /// with 403 until the process is restarted.
+    /// </summary>
+    /// <param name="requestFactory">Creates the request. Called again for the retry.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The response.</returns>
+    private async Task<HttpResponseMessage> SendAuthenticatedAsync(
+        Func<Task<HttpResponseMessage>> requestFactory,
+        CancellationToken cancellationToken)
+    {
+        await EnsureAuthenticatedAsync(cancellationToken).ConfigureAwait(false);
+
+        var response = await requestFactory().ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.Forbidden)
+        {
+            return response;
+        }
+
+        _logger.LogInformation("qBittorrent session rejected (403), re-authenticating");
+        response.Dispose();
+
+        _isAuthenticated = false;
+        var success = await LoginAsync(cancellationToken, force: true).ConfigureAwait(false);
+        if (!success)
+        {
+            throw new InvalidOperationException("Failed to re-authenticate with qBittorrent");
+        }
+
+        return await requestFactory().ConfigureAwait(false);
     }
 
     /// <inheritdoc />

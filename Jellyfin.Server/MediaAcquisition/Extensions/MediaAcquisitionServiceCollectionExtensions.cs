@@ -53,10 +53,13 @@ public static class MediaAcquisitionServiceCollectionExtensions
             return services;
         }
 
-        // Register HTTP client for indexers
+        // Register HTTP client for indexers.
+        // The timeout has to clear the aggregator's own fan-out latency (Prowlarr waits for
+        // its slowest tracker), otherwise every search fails with TaskCanceledException.
+        var indexerTimeout = TimeSpan.FromSeconds(Math.Max(5, options.IndexerTimeoutSeconds));
         services.AddHttpClient(IndexerHttpClient, client =>
         {
-            client.Timeout = TimeSpan.FromSeconds(30);
+            client.Timeout = indexerTimeout;
             client.DefaultRequestHeaders.Accept.Add(
                 new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/xml"));
             client.DefaultRequestHeaders.Accept.Add(
@@ -76,18 +79,19 @@ public static class MediaAcquisitionServiceCollectionExtensions
             var logger = sp.GetRequiredService<ILogger<QBittorrentClient>>();
 
             // Create a dedicated HttpClientHandler with a persistent CookieContainer
+            var cookieContainer = new CookieContainer();
             var handler = new HttpClientHandler
             {
                 AutomaticDecompression = DecompressionMethods.All,
                 UseCookies = true,
-                CookieContainer = new CookieContainer()
+                CookieContainer = cookieContainer
             };
 
             var httpClient = new HttpClient(handler, disposeHandler: true);
             httpClient.DefaultRequestHeaders.Accept.Add(
                 new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("application/json"));
 
-            return new QBittorrentClient(httpClient, logger, opts);
+            return new QBittorrentClient(httpClient, logger, opts, cookieContainer);
         });
 
         // Register repositories

@@ -9,6 +9,8 @@ using Jellyfin.Server.MediaAcquisition.Data.Entities;
 using Jellyfin.Server.MediaAcquisition.Events;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Controller.Providers;
+using MediaBrowser.Model.IO;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -22,6 +24,8 @@ public class AutoImportWorker : BackgroundService
 {
     private readonly ITorrentDownloadRepository _repository;
     private readonly ILibraryManager _libraryManager;
+    private readonly ILibraryMonitor _libraryMonitor;
+    private readonly IFileSystem _fileSystem;
     private readonly ITorrentProgressEventEmitter _eventEmitter;
     private readonly ILogger<AutoImportWorker> _logger;
     private readonly MediaAcquisitionOptions _options;
@@ -31,18 +35,24 @@ public class AutoImportWorker : BackgroundService
     /// </summary>
     /// <param name="repository">The download repository.</param>
     /// <param name="libraryManager">The library manager.</param>
+    /// <param name="libraryMonitor">The library monitor.</param>
+    /// <param name="fileSystem">The file system.</param>
     /// <param name="eventEmitter">The event emitter for progress updates.</param>
     /// <param name="logger">The logger.</param>
     /// <param name="options">The configuration options.</param>
     public AutoImportWorker(
         ITorrentDownloadRepository repository,
         ILibraryManager libraryManager,
+        ILibraryMonitor libraryMonitor,
+        IFileSystem fileSystem,
         ITorrentProgressEventEmitter eventEmitter,
         ILogger<AutoImportWorker> logger,
         IOptions<MediaAcquisitionOptions> options)
     {
         _repository = repository;
         _libraryManager = libraryManager;
+        _libraryMonitor = libraryMonitor;
+        _fileSystem = fileSystem;
         _eventEmitter = eventEmitter;
         _logger = logger;
         _options = options.Value;
@@ -149,23 +159,46 @@ public class AutoImportWorker : BackgroundService
             // The movie will be picked up when the library is refreshed
         }
 
-        // Trigger library scan
-        if (!string.IsNullOrEmpty(libraryPath))
+        // Point the library monitor at the new content so it is picked up now rather than
+        // waiting for the next scheduled scan.
+        var reportPath = libraryPath ?? download.SavePath ?? download.ContentPath;
+        if (!string.IsNullOrEmpty(reportPath))
         {
-            _logger.LogInformation("Triggering library scan for path: {Path}", libraryPath);
+            _logger.LogInformation("Reporting file system change for path: {Path}", reportPath);
+            _libraryMonitor.ReportFileSystemChanged(reportPath);
+        }
 
-            // Find the library containing this path
-            var folders = _libraryManager.GetVirtualFolders();
-            var matchingFolder = folders
-                .FirstOrDefault(f => f.Locations.Any(l =>
-                    libraryPath.StartsWith(l, StringComparison.OrdinalIgnoreCase)));
+        // Refresh the owning library so the new file is added to the database.
+        var folders = _libraryManager.GetVirtualFolders();
+        var matchingFolder = folders
+            .FirstOrDefault(f => f.Locations.Any(l =>
+                !string.IsNullOrEmpty(reportPath)
+                && reportPath.StartsWith(l, StringComparison.OrdinalIgnoreCase)));
 
-            if (matchingFolder != null)
+        if (matchingFolder != null)
+        {
+            _logger.LogInformation("Refreshing library: {Library}", matchingFolder.Name);
+
+            var folderItem = _libraryManager.GetItemById(Guid.Parse(matchingFolder.ItemId));
+            if (folderItem != null)
             {
-                // Queue a library scan for this folder
-                // Note: In a real implementation, you would use ILibraryMonitor or schedule a task
-                _logger.LogInformation("Queuing library refresh for: {Library}", matchingFolder.Name);
+                await folderItem.RefreshMetadata(
+                    new MetadataRefreshOptions(new DirectoryService(_fileSystem))
+                    {
+                        ReplaceAllMetadata = false,
+                        ImageRefreshMode = MetadataRefreshMode.Default,
+                        MetadataRefreshMode = MetadataRefreshMode.Default
+                    },
+                    cancellationToken).ConfigureAwait(false);
             }
+            else
+            {
+                _logger.LogWarning("Could not resolve library item for {Library}", matchingFolder.Name);
+            }
+        }
+        else
+        {
+            _logger.LogWarning("No library contains {Path}; content will be picked up by the next scheduled scan", reportPath);
         }
 
         // Mark as imported

@@ -67,6 +67,25 @@ public class MediaAcquisitionOptions
     /// Default is 5GB.
     /// </summary>
     public long MinimumFreeSpaceBytes { get; set; } = 5L * 1024 * 1024 * 1024;
+
+    /// <summary>
+    /// Gets or sets the per-request HTTP timeout in seconds for indexer calls.
+    /// Aggregating indexers such as Prowlarr fan out to many trackers and can legitimately
+    /// take a minute or more, so this must exceed the aggregator's own worst-case latency.
+    /// </summary>
+    public int IndexerTimeoutSeconds { get; set; } = 90;
+
+    /// <summary>
+    /// Gets or sets the overall wall-clock budget in seconds for a single search request.
+    /// When the budget is exhausted, whatever results have arrived so far are returned
+    /// instead of leaving the caller waiting indefinitely.
+    /// </summary>
+    public int SearchTimeoutSeconds { get; set; } = 100;
+
+    /// <summary>
+    /// Gets or sets the maximum number of search patterns issued concurrently per request.
+    /// </summary>
+    public int MaxConcurrentSearches { get; set; } = 5;
 }
 
 /// <summary>

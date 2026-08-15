@@ -3,12 +3,14 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Jellyfin.Server.MediaAcquisition.Configuration;
 using Jellyfin.Server.MediaAcquisition.Indexers;
 using Jellyfin.Server.MediaAcquisition.Utils;
 using MediaBrowser.Controller.Entities.Movies;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace Jellyfin.Server.MediaAcquisition.Services;
 
@@ -20,6 +22,7 @@ public class TorrentSearchService : ITorrentSearchService
     private readonly IEnumerable<ITorrentIndexer> _indexers;
     private readonly ILibraryManager _libraryManager;
     private readonly ILogger<TorrentSearchService> _logger;
+    private readonly MediaAcquisitionOptions _options;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TorrentSearchService"/> class.
@@ -27,14 +30,17 @@ public class TorrentSearchService : ITorrentSearchService
     /// <param name="indexers">The configured indexers.</param>
     /// <param name="libraryManager">The library manager.</param>
     /// <param name="logger">The logger.</param>
+    /// <param name="options">The configuration options.</param>
     public TorrentSearchService(
         IEnumerable<ITorrentIndexer> indexers,
         ILibraryManager libraryManager,
-        ILogger<TorrentSearchService> logger)
+        ILogger<TorrentSearchService> logger,
+        IOptions<MediaAcquisitionOptions> options)
     {
         _indexers = indexers;
         _libraryManager = libraryManager;
         _logger = logger;
+        _options = options.Value;
     }
 
     /// <inheritdoc />
@@ -89,11 +95,7 @@ public class TorrentSearchService : ITorrentSearchService
         }
 
         // Sort by seeders (descending) and remove duplicates by info hash
-        var sortedResults = allResults
-            .GroupBy(r => r.InfoHash ?? r.MagnetLink)
-            .Select(g => g.OrderByDescending(r => r.Seeders).First())
-            .OrderByDescending(r => r.Seeders)
-            .ToList();
+        var sortedResults = DeduplicateAndSort(allResults);
 
         _logger.LogInformation(
             "Found {Count} unique results for {Series} S{Season:D2}E{Episode:D2}",
@@ -150,11 +152,7 @@ public class TorrentSearchService : ITorrentSearchService
         }
 
         // Sort by seeders (descending) and remove duplicates
-        var sortedResults = allResults
-            .GroupBy(r => r.InfoHash ?? r.MagnetLink)
-            .Select(g => g.OrderByDescending(r => r.Seeders).First())
-            .OrderByDescending(r => r.Seeders)
-            .ToList();
+        var sortedResults = DeduplicateAndSort(allResults);
 
         _logger.LogInformation("Found {Count} unique results for {Movie}", sortedResults.Count, movieName);
 
@@ -198,11 +196,7 @@ public class TorrentSearchService : ITorrentSearchService
             allResults.AddRange(resultSet);
         }
 
-        return allResults
-            .GroupBy(r => r.InfoHash ?? r.MagnetLink)
-            .Select(g => g.OrderByDescending(r => r.Seeders).First())
-            .OrderByDescending(r => r.Seeders)
-            .ToList();
+        return DeduplicateAndSort(allResults);
     }
 
     /// <inheritdoc />
@@ -311,7 +305,11 @@ public class TorrentSearchService : ITorrentSearchService
         string category = "movie",
         CancellationToken cancellationToken = default)
     {
-        var patternList = patterns.ToList();
+        var patternList = patterns
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
         if (patternList.Count == 0)
         {
             return Array.Empty<TorrentSearchResult>();
@@ -319,13 +317,49 @@ public class TorrentSearchService : ITorrentSearchService
 
         _logger.LogDebug("Searching with {Count} patterns: {Patterns}", patternList.Count, string.Join(", ", patternList));
 
-        var allResults = new List<TorrentSearchResult>();
+        // Patterns are searched concurrently. Run sequentially, a single slow aggregator
+        // multiplies its latency by the pattern count and the request outlives any sane
+        // proxy timeout.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        budget.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, _options.SearchTimeoutSeconds)));
 
-        // Search each pattern and aggregate results
-        foreach (var pattern in patternList)
+        using var throttle = new SemaphoreSlim(Math.Max(1, _options.MaxConcurrentSearches));
+
+        var searchTasks = patternList.Select(async pattern =>
         {
-            var results = await SearchByQueryAsync(pattern, category, cancellationToken).ConfigureAwait(false);
-            allResults.AddRange(results);
+            await throttle.WaitAsync(budget.Token).ConfigureAwait(false);
+            try
+            {
+                return await SearchByQueryAsync(pattern, category, budget.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return (IReadOnlyList<TorrentSearchResult>)Array.Empty<TorrentSearchResult>();
+            }
+            finally
+            {
+                throttle.Release();
+            }
+        });
+
+        IReadOnlyList<TorrentSearchResult>[] results;
+        try
+        {
+            results = await Task.WhenAll(searchTasks).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(
+                "Search budget of {Budget}s exhausted for patterns: {Patterns}",
+                _options.SearchTimeoutSeconds,
+                string.Join(", ", patternList));
+            return Array.Empty<TorrentSearchResult>();
+        }
+
+        var allResults = new List<TorrentSearchResult>();
+        foreach (var resultSet in results)
+        {
+            allResults.AddRange(resultSet);
         }
 
         return DeduplicateAndSort(allResults);
@@ -333,10 +367,27 @@ public class TorrentSearchService : ITorrentSearchService
 
     private static IReadOnlyList<TorrentSearchResult> DeduplicateAndSort(List<TorrentSearchResult> results)
     {
+        // Falling back to the title matters: results with neither hash nor magnet would all
+        // share a null key and collapse into a single entry.
         return results
-            .GroupBy(r => r.InfoHash ?? r.MagnetLink)
+            .GroupBy(
+                r => FirstNonEmpty(r.InfoHash, r.MagnetLink, r.Title),
+                StringComparer.OrdinalIgnoreCase)
             .Select(g => g.OrderByDescending(r => r.Seeders).First())
             .OrderByDescending(r => r.Seeders)
             .ToList();
+    }
+
+    private static string FirstNonEmpty(params string?[] values)
+    {
+        foreach (var value in values)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value;
+            }
+        }
+
+        return string.Empty;
     }
 }
