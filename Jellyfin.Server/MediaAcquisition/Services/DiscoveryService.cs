@@ -120,12 +120,12 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         {
             var result = await _tmdbClient.GetTrendingMoviesAsync(TimeWindow.Week, page, _options.TmdbLanguage, cancellationToken).ConfigureAwait(false);
 
-            var movies = result.Results.Select(MapToMovieDto).ToList();
+            var movies = result?.Results?.Select(MapToMovieDto).ToList() ?? new List<DiscoveryMovieDto>();
             var dto = new DiscoveryPagedResultDto<DiscoveryMovieDto>
             {
-                Page = result.Page,
-                TotalPages = result.TotalPages,
-                TotalResults = result.TotalResults,
+                Page = result?.Page ?? page,
+                TotalPages = result?.TotalPages ?? 0,
+                TotalResults = result?.TotalResults ?? 0,
                 Results = await PopulateMovieFavoritesAsync(movies, userId, cancellationToken).ConfigureAwait(false)
             };
 
@@ -196,12 +196,12 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         {
             var result = await _tmdbClient.GetMoviePopularListAsync(_options.TmdbLanguage, page, null, cancellationToken).ConfigureAwait(false);
 
-            var movies = result.Results.Select(MapToMovieDto).ToList();
+            var movies = result?.Results?.Select(MapToMovieDto).ToList() ?? new List<DiscoveryMovieDto>();
             var dto = new DiscoveryPagedResultDto<DiscoveryMovieDto>
             {
-                Page = result.Page,
-                TotalPages = result.TotalPages,
-                TotalResults = result.TotalResults,
+                Page = result?.Page ?? page,
+                TotalPages = result?.TotalPages ?? 0,
+                TotalResults = result?.TotalResults ?? 0,
                 Results = await PopulateMovieFavoritesAsync(movies, userId, cancellationToken).ConfigureAwait(false)
             };
 
@@ -275,12 +275,12 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         {
             var result = await _tmdbClient.SearchMovieAsync(query, page, false, year ?? 0, null, 0, cancellationToken).ConfigureAwait(false);
 
-            var movies = result.Results.Select(MapToMovieDto).ToList();
+            var movies = result?.Results?.Select(MapToMovieDto).ToList() ?? new List<DiscoveryMovieDto>();
             var dto = new DiscoveryPagedResultDto<DiscoveryMovieDto>
             {
-                Page = result.Page,
-                TotalPages = result.TotalPages,
-                TotalResults = result.TotalResults,
+                Page = result?.Page ?? page,
+                TotalPages = result?.TotalPages ?? 0,
+                TotalResults = result?.TotalResults ?? 0,
                 Results = await PopulateMovieFavoritesAsync(movies, userId, cancellationToken).ConfigureAwait(false)
             };
 
@@ -352,8 +352,8 @@ public class DiscoveryService : IDiscoveryService, IDisposable
             var dto = new DiscoveryMovieDto
             {
                 Id = movie.Id,
-                Title = movie.Title,
-                OriginalTitle = movie.OriginalTitle,
+                Title = movie.Title ?? string.Empty,
+                OriginalTitle = movie.OriginalTitle ?? string.Empty,
                 Overview = movie.Overview ?? string.Empty,
                 PosterPath = GetImageUrl(movie.PosterPath),
                 BackdropPath = GetImageUrl(movie.BackdropPath, "w1280"),
@@ -361,7 +361,7 @@ public class DiscoveryService : IDiscoveryService, IDisposable
                 ReleaseYear = movie.ReleaseDate?.Year,
                 VoteAverage = movie.VoteAverage,
                 VoteCount = movie.VoteCount,
-                Genres = movie.Genres?.Select(g => g.Name).ToList() ?? new List<string>(),
+                Genres = movie.Genres?.Select(g => g.Name ?? string.Empty).ToList() ?? new List<string>(),
                 Runtime = movie.Runtime,
                 ImdbId = movie.ImdbId,
                 Tagline = movie.Tagline,
@@ -428,12 +428,12 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         {
             var result = await _tmdbClient.GetTrendingTvAsync(TimeWindow.Week, page, _options.TmdbLanguage, cancellationToken).ConfigureAwait(false);
 
-            var shows = result.Results.Select(MapToTvShowDto).ToList();
+            var shows = result?.Results?.Select(MapToTvShowDto).ToList() ?? new List<DiscoveryTvShowDto>();
             var dto = new DiscoveryPagedResultDto<DiscoveryTvShowDto>
             {
-                Page = result.Page,
-                TotalPages = result.TotalPages,
-                TotalResults = result.TotalResults,
+                Page = result?.Page ?? page,
+                TotalPages = result?.TotalPages ?? 0,
+                TotalResults = result?.TotalResults ?? 0,
                 Results = await PopulateTvShowFavoritesAsync(shows, userId, cancellationToken).ConfigureAwait(false)
             };
 
@@ -505,12 +505,12 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         {
             var result = await _tmdbClient.GetTvShowPopularAsync(page, _options.TmdbLanguage, cancellationToken).ConfigureAwait(false);
 
-            var shows = result.Results.Select(MapToTvShowDto).ToList();
+            var shows = result?.Results?.Select(MapToTvShowDto).ToList() ?? new List<DiscoveryTvShowDto>();
             var dto = new DiscoveryPagedResultDto<DiscoveryTvShowDto>
             {
-                Page = result.Page,
-                TotalPages = result.TotalPages,
-                TotalResults = result.TotalResults,
+                Page = result?.Page ?? page,
+                TotalPages = result?.TotalPages ?? 0,
+                TotalResults = result?.TotalResults ?? 0,
                 Results = await PopulateTvShowFavoritesAsync(shows, userId, cancellationToken).ConfigureAwait(false)
             };
 
@@ -589,7 +589,7 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         try
         {
             // Use the overload without year filter if year is not specified (0 can cause issues)
-            SearchContainer<SearchTv> result;
+            SearchContainer<SearchTv>? result;
             if (year.HasValue && year.Value > 0)
             {
                 result = await _tmdbClient.SearchTvShowAsync(query, _options.TmdbLanguage, page, false, year.Value, cancellationToken).ConfigureAwait(false);
@@ -599,14 +599,14 @@ public class DiscoveryService : IDiscoveryService, IDisposable
                 result = await _tmdbClient.SearchTvShowAsync(query, _options.TmdbLanguage, page, false, 0, cancellationToken).ConfigureAwait(false);
             }
 
-            _logger.LogInformation("TMDB returned {Count} TV shows for query: {Query}, total results: {Total}", result.Results.Count, query, result.TotalResults);
+            _logger.LogInformation("TMDB returned {Count} TV shows for query: {Query}, total results: {Total}", result?.Results?.Count ?? 0, query, result?.TotalResults ?? 0);
 
-            var shows = result.Results.Select(MapToTvShowDto).ToList();
+            var shows = result?.Results?.Select(MapToTvShowDto).ToList() ?? new List<DiscoveryTvShowDto>();
             var dto = new DiscoveryPagedResultDto<DiscoveryTvShowDto>
             {
-                Page = result.Page,
-                TotalPages = result.TotalPages,
-                TotalResults = result.TotalResults,
+                Page = result?.Page ?? page,
+                TotalPages = result?.TotalPages ?? 0,
+                TotalResults = result?.TotalResults ?? 0,
                 Results = await PopulateTvShowFavoritesAsync(shows, userId, cancellationToken).ConfigureAwait(false)
             };
 
@@ -679,8 +679,8 @@ public class DiscoveryService : IDiscoveryService, IDisposable
             var dto = new DiscoveryTvShowDto
             {
                 Id = show.Id,
-                Name = show.Name,
-                OriginalName = show.OriginalName,
+                Name = show.Name ?? string.Empty,
+                OriginalName = show.OriginalName ?? string.Empty,
                 Overview = show.Overview ?? string.Empty,
                 PosterPath = GetImageUrl(show.PosterPath),
                 BackdropPath = GetImageUrl(show.BackdropPath, "w1280"),
@@ -688,7 +688,7 @@ public class DiscoveryService : IDiscoveryService, IDisposable
                 FirstAirYear = show.FirstAirDate?.Year,
                 VoteAverage = show.VoteAverage,
                 VoteCount = show.VoteCount,
-                Genres = show.Genres?.Select(g => g.Name).ToList() ?? new List<string>(),
+                Genres = show.Genres?.Select(g => g.Name ?? string.Empty).ToList() ?? new List<string>(),
                 NumberOfSeasons = show.NumberOfSeasons,
                 NumberOfEpisodes = show.NumberOfEpisodes,
                 Status = show.Status,
@@ -756,7 +756,7 @@ public class DiscoveryService : IDiscoveryService, IDisposable
                 Episodes = season.Episodes?.Select(e => new DiscoveryEpisodeDto
                 {
                     Id = e.Id,
-                    EpisodeNumber = e.EpisodeNumber,
+                    EpisodeNumber = (int)e.EpisodeNumber,
                     SeasonNumber = e.SeasonNumber,
                     Name = e.Name ?? $"Episode {e.EpisodeNumber}",
                     Overview = e.Overview ?? string.Empty,
@@ -805,7 +805,7 @@ public class DiscoveryService : IDiscoveryService, IDisposable
             var dto = new DiscoveryEpisodeDto
             {
                 Id = episode.Id ?? 0,
-                EpisodeNumber = episode.EpisodeNumber,
+                EpisodeNumber = (int)episode.EpisodeNumber,
                 SeasonNumber = episode.SeasonNumber,
                 Name = episode.Name ?? $"Episode {episode.EpisodeNumber}",
                 Overview = episode.Overview ?? string.Empty,
@@ -955,8 +955,8 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         return new DiscoveryMovieDto
         {
             Id = movie.Id,
-            Title = movie.Title,
-            OriginalTitle = movie.OriginalTitle,
+            Title = movie.Title ?? string.Empty,
+            OriginalTitle = movie.OriginalTitle ?? string.Empty,
             Overview = movie.Overview ?? string.Empty,
             PosterPath = GetImageUrl(movie.PosterPath),
             BackdropPath = GetImageUrl(movie.BackdropPath, "w1280"),
@@ -972,8 +972,8 @@ public class DiscoveryService : IDiscoveryService, IDisposable
         return new DiscoveryTvShowDto
         {
             Id = show.Id,
-            Name = show.Name,
-            OriginalName = show.OriginalName,
+            Name = show.Name ?? string.Empty,
+            OriginalName = show.OriginalName ?? string.Empty,
             Overview = show.Overview ?? string.Empty,
             PosterPath = GetImageUrl(show.PosterPath),
             BackdropPath = GetImageUrl(show.BackdropPath, "w1280"),
